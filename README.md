@@ -1,0 +1,258 @@
+# Indian Portfolio Agent
+
+An AI pipeline that reads hundreds of pages of Indian government policy PDFs and produces citation-backed investability ratings for equity sectors.
+
+---
+
+## The Problem
+
+Every year, the Indian government publishes the **Economic Survey** (200+ pages of policy intent — what the government *plans* to do) and **NITI Aayog** publishes execution reports (hundreds more pages of ground reality — what *actually* happened). Together, these documents contain the most valuable signal for Indian macro investing. But they are nearly impossible to use systematically because:
+
+| Problem | What happens |
+|---|---|
+| **Size** | Each document is 200–400 pages. Reading one takes hours. Tracking five years of policy evolution is infeasible. |
+| **Traditional RAG fails** | Standard "chunk every 1000 characters" approaches shatter tables, orphan sentences, lose section context, and make timeline comparison impossible. |
+| **Policy vs. Reality gap** | The Economic Survey says "we will build X." NITI Aayog says "X is 30% complete, delayed by regulation Y." There is no existing system that connects these two sources. |
+| **Sector mapping** | Government documents don't use standard equity sector names. They talk about "PLI schemes for bulk drugs" — a human investor knows this means Pharmaceuticals, but a naive search system doesn't. |
+
+**The result:** Most investors relying on these documents either skim headlines or miss the execution-vs-intent gap entirely.
+
+---
+
+## What This System Does
+
+Instead of "dumb chunking," this pipeline uses an LLM during ingestion to **parse PDFs into structured, schema-bound JSON records** — each tagged with sector, policy area, year, statistics, execution status, challenges, and source page numbers.
+
+Then it runs a LangGraph agent that combines these structured policy records with live web research to produce an **investability assessment** for each sector.
+
+```
+Raw PDFs    →   Structured JSON    →   ChromaDB    →   Sector Dossier    →   Investability Rating
+(econ survey,     (sector, year,         (searchable     (chronological         (BUY/HOLD/AVOID
+ niti aayog)      stats, execution)       by sector)      timeline)              with evidence)
+```
+
+---
+
+## Example Output
+
+Here's what the system produces when asked to analyze the **Pharmaceuticals** sector:
+
+### Structured policy record (ingestion output)
+```json
+{
+  "sector": "Pharmaceuticals",
+  "policy_area": "PLI Scheme for Bulk Drugs",
+  "proposal": "Rs 6,940 crore outlay to boost domestic API manufacturing",
+  "challenges_mentioned": "Heavy import dependence on China for critical APIs",
+  "key_statistics": "35 APIs targeted; 53 applications approved",
+  "context": "Reduce supply chain vulnerability exposed during COVID-19",
+  "year": 2023,
+  "source_heading": "INDUSTRY: MAKING INDIA A MANUFACTURING HUB",
+  "source_pages": [286, 292]
+}
+```
+
+### Investability assessment (analysis output)
+```
+Sector: Pharmaceuticals
+Rating: BUY
+Confidence: HIGH
+Horizon: MEDIUM_TERM (1-3 years)
+
+Policy Trajectory:
+Government commitment to the pharmaceutical sector has intensified over five years,
+with clear evolution from foundational PLI schemes (Rs 15,000 crore for pharma) to
+targeted R&D initiatives (PRIP scheme with Rs 5,000 crore outlay).
+
+Tailwinds:
+  ✓ PLI schemes attracted Rs 41,943 crore in investment (vs. Rs 17,275 crore committed)
+  ✓ API exports surpassed imports in FY25: Rs 41,500 crore exports
+  ✓ Jan Aushadhi Scheme: Rs 1,470 crore in sales, 10-12 lakh daily visitors
+
+Headwinds:
+  ✗ 74% of API imports still come from China (Rs 29,064 crore)
+  ✗ MSMEs struggling with revised Schedule M compliance costs
+  ✗ Limited venture funding for pharma R&D
+
+Key Risks:
+  ⚠ Geopolitical dependency on Chinese API supply chain
+  ⚠ USFDA warning letters could disrupt export momentum
+
+Web Sources (10): pib.gov.in, economictimes.com, pharma-dept.gov.in
+```
+
+Every claim is traced back to either a specific Economic Survey chapter/page or a cited web source.
+
+---
+
+## How It Works (3 Phases)
+
+### Phase 1: Ingestion
+
+```
+PDF bytes → Font-aware parsing → Section splitting → LLM extraction → Structured JSON
+```
+
+1. **Font-aware PDF parsing** (`src/indian_portfolio_agent/parse/pdf.py`): Uses PyMuPDF to detect heading hierarchy from actual font sizes and boldness — not regex guessing. It auto-detects the body text size, then identifies headings as larger + bolder fonts. Filters out chart noise (small-font numeric fragments).
+
+2. **Semantic section splitting** (`src/indian_portfolio_agent/parse/section_splitter.py`): Splits the PDF at detected chapter/section headings. Small sections (<300 chars) are merged forward. Glossary, appendix, and table-of-contents sections are skipped.
+
+3. **LLM structured extraction** (`src/indian_portfolio_agent/parse/structured_extractor.py`): Sections are batched into ~16,000-character windows and sent to a 120B-parameter model. The model extracts structured records matching schemas tailored to each document type:
+   - **Economic Survey schema**: captures `proposal`, `challenges_mentioned`, `prior_execution_status`, `key_statistics`
+   - **NITI Aayog schema**: captures `policy_change_details`, `on_ground_execution`, `bottlenecks`, `recommendations`
+
+4. **Checkpointing**: Each document's progress is tracked in `extraction_state.json`. If the pipeline is interrupted, it resumes exactly where it left off. Extraction runs multi-threaded (up to 12 workers) to handle API rate limits efficiently.
+
+5. **Vector indexing**: Extracted records are stored in ChromaDB with metadata (`canonical_sector`, `year`, `doc_type`, `policy_area`) enabling exact-match retrieval by sector.
+
+### Phase 2: Sector Normalization
+
+Raw sector names from the LLM (e.g., "Pharma", "Pharmaceutical Industry", "Bulk Drugs") are mapped to a canonical set using `data/sector_map.json`. This ensures that searching for "Pharmaceuticals" finds records tagged with any variant.
+
+### Phase 3: Analysis (LangGraph Agent)
+
+The analysis runs as a 4-node LangGraph workflow (`src/indian_portfolio_agent/graph/workflow.py`):
+
+```
+gap_analysis → web_research → sector_analysis → report
+```
+
+1. **Gap Analysis** (`gap_analysis_node`): For each sector, a cheap model reads the policy dossier and identifies missing information (e.g., "No recent market size data," "Missing private sector response"). It generates targeted search queries.
+
+2. **Web Research** (`web_research_node`): Uses OpenRouter's web-search plugin to gather live data from authoritative Indian sources (pib.gov.in, rbi.org.in, economictimes.com, etc.), specifically targeting the gaps identified in step 1.
+
+3. **Sector Analysis** (`sector_analysis_node`): A frontier model receives **both** the policy dossier (Source A) and the web research (Source B). It triangulates policy intent against ground reality, producing a rating (STRONG_BUY / BUY / HOLD / CAUTIOUS / AVOID) with tailwinds, headwinds, risks, and a detailed rationale.
+
+4. **Report** (`report_node`): Results are saved as a JSON artifact in `outputs/` with full citation trails.
+
+---
+
+## Project Layout
+
+```
+IndianPortfolioAgent/
+├── src/indian_portfolio_agent/
+│   ├── cli/
+│   │   ├── ingest.py              # Phase 1: PDF → structured JSON + ChromaDB
+│   │   ├── analyse.py             # Phase 3: run investability analysis
+│   │   └── run_demo.py            # Minimal wiring test
+│   ├── graph/
+│   │   ├── state.py               # LangGraph state (TypedDict)
+│   │   ├── nodes.py               # gap_analysis, web_research, sector_analysis, report
+│   │   └── workflow.py            # Graph definition + async runner
+│   ├── llm/
+│   │   └── openrouter.py          # OpenRouter chat client (supports web-search plugin)
+│   ├── parse/
+│   │   ├── pdf.py                 # Font-aware PDF extraction (PyMuPDF)
+│   │   ├── section_splitter.py    # Heading-based section splitting
+│   │   └── structured_extractor.py # LLM extraction into schema-bound JSON
+│   ├── retrieve/
+│   │   ├── dossier.py             # ChromaDB → chronological sector dossier
+│   │   └── web_research.py        # Gap-targeted web research (OpenRouter)
+│   └── store/
+│       ├── extraction_state.py    # Checkpointing state machine
+│       ├── sector_map.py          # Raw→canonical sector name mapping
+│       └── paths.py               # Directory resolution
+├── data/
+│   ├── structured/                # Extracted JSON records (per document)
+│   ├── vector_db/                 # ChromaDB persistent storage
+│   ├── state/                     # extraction_state.json
+│   └── sector_map.json            # LLM-generated sector name mapping
+├── outputs/                       # Analysis run results (JSON)
+├── policy_docs/                   # Source PDFs (economic_survey/, niti_aayog/)
+├── scripts/
+│   ├── run_all_extractions.sh     # Batch extraction for all years
+│   ├── normalize_sectors.py       # Generate sector_map.json
+│   └── test_phase2_pipeline.py    # Integration tests
+└── pyproject.toml
+```
+
+---
+
+## Quickstart
+
+### 1. Install
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -e .
+```
+
+### 2. Set up OpenRouter
+
+Create a `.env` file with your API key:
+
+```
+OPENROUTER_API_KEY=sk-or-v1-...
+```
+
+### 3. Download government PDFs
+
+```bash
+python -m indian_portfolio_agent.cli.ingest download --pages 5
+```
+
+This scrapes the NITI Aayog website for report PDFs. Place Economic Survey chapters manually in `policy_docs/economic_survey/`.
+
+### 4. Extract structured records
+
+```bash
+python -m indian_portfolio_agent.cli.ingest extract
+```
+
+This runs the full pipeline: font-aware section splitting → LLM extraction → ChromaDB indexing. Use `--force` to re-extract from scratch.
+
+### 5. Run analysis
+
+```bash
+# Analyze one sector
+python -m indian_portfolio_agent.cli.analyse --sector "Pharmaceuticals"
+
+# Analyze multiple sectors
+python -m indian_portfolio_agent.cli.analyse --sector "Healthcare" "Infrastructure" "Agriculture"
+
+# Analyze all known sectors
+python -m indian_portfolio_agent.cli.analyse --all
+
+# See everything (prompts, dossiers, raw LLM output)
+python -m indian_portfolio_agent.cli.analyse --sector "Pharmaceuticals" --verbose
+
+# List available sectors
+python -m indian_portfolio_agent.cli.analyse --list
+```
+
+---
+
+## Key Design Decisions
+
+**Why font-aware PDF parsing instead of naive text extraction?**
+PDF text extraction tools like pypdf give you a flat stream of characters. You lose all structural information — what's a heading, what's body text, what's a chart. This system uses PyMuPDF to inspect font sizes and boldness, auto-detects the heading hierarchy, and splits at semantic boundaries. This means the LLM receives coherent chapters instead of garbage fragments.
+
+**Why extract structured JSON at ingestion time instead of at query time?**
+Traditional RAG stores raw text chunks and hopes the LLM can answer questions from them. This doesn't work for policy analysis because:
+- You need chronological comparison ("how has this policy evolved from 2022 to 2026?")
+- You need cross-document joins ("what did the Economic Survey promise vs what NITI Aayog says happened?")
+- You need consistent sector tagging across years
+
+By extracting structured records upfront, all of this becomes a database query on metadata fields.
+
+**Why gap-targeted web research instead of a generic search?**
+If the dossier already has 50 records on a sector's PLI scheme execution, searching again for "PLI scheme status" wastes API calls and duplicates information. The gap analysis step identifies what's *missing* (e.g., "no FDI data for 2025") and generates queries only for those gaps.
+
+---
+
+## What This Is Not
+
+- **Not a real-time stock screener** — this is periodic macro research, not a trading bot
+- **Not financial advice** — the ratings are AI-generated assessments; they carry no regulatory standing
+- **Not a generic RAG system** — it's purpose-built for Indian government policy documents with specific schemas
+
+---
+
+## Dependencies
+
+- **LangGraph** — agent workflow orchestration
+- **PyMuPDF + pdfplumber** — font-aware PDF parsing and table extraction
+- **ChromaDB** — vector store with metadata filtering
+- **OpenRouter** — LLM API (models: `gpt-oss-120b` for extraction, `gpt-4.1` for analysis, `gpt-4.1-mini` for gap analysis)
+- **Rich** — terminal output formatting
