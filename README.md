@@ -186,13 +186,26 @@ Create a `.env` file with your API key:
 OPENROUTER_API_KEY=sk-or-v1-...
 ```
 
-### 3. Download government PDFs
+### 3. Get the data
+
+The `policy_docs/` and `data/` directories are **not committed to this repo** — they contain large PDFs and auto-generated extraction artifacts. Use the steps below to set them up.
+
+**NITI Aayog reports** — automatically scraped and downloaded:
 
 ```bash
 python -m indian_portfolio_agent.cli.ingest download --pages 5
 ```
 
-This scrapes the NITI Aayog website for report PDFs. Place Economic Survey chapters manually in `policy_docs/economic_survey/`.
+This scrapes the [NITI Aayog website](https://niti.gov.in/reports-and-publication) for publicly available PDF reports and places them in `policy_docs/niti_aayog/`. The `--pages` flag controls how many pages of results to scrape (default: 5, yielding ~315 reports).
+
+**Economic Survey chapters** — downloaded manually:
+
+The Economic Survey PDFs must be placed manually in `policy_docs/economic_survey/`. Download the chapter-wise PDFs from [indiabudget.gov.in](https://www.indiabudget.gov.in/economicsurvey/) for each year you want to analyze. Name them consistently (e.g., `echapter_2025.pdf`, `echapter_2026.pdf`).
+
+**After extraction** (step 4 below), the pipeline populates `data/` with:
+- `data/structured/` — per-document JSON records from LLM extraction
+- `data/vector_db/` — ChromaDB persistent index
+- `data/state/` — checkpoint files for resumable extraction
 
 ### 4. Extract structured records
 
