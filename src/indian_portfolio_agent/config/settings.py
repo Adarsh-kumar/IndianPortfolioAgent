@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     # Storage
     data_dir: str = "data"
     outputs_dir: str = "outputs"
+    policy_docs_dir: str = "policy_docs"
 
     # Caching
     enable_cache: bool = True

@@ -19,7 +19,12 @@ from indian_portfolio_agent.llm import openrouter_chat, ChatMessage
 def collect_raw_sectors() -> list[str]:
     """Return sorted unique sector names across all structured JSONs."""
     sectors = set()
-    for f in sorted(glob.glob(str(ROOT / "data/structured/echapter_*_structured.json"))):
+    # Every document type, not just echapter_*: the narrower glob excluded all
+    # NITI Aayog labels, so their sectors never entered the map and every one
+    # of their records fell through to the fallback bucket.
+    for f in sorted(glob.glob(str(ROOT / "data/structured/*_structured.json"))):
+        if Path(f).name.startswith("test_"):
+            continue
         for rec in json.loads(Path(f).read_text()):
             s = rec.get("sector", "").strip()
             if s:
@@ -91,26 +96,32 @@ def main():
     print(f"Found {len(raw_sectors)} unique raw sector names")
 
     map_file = ROOT / "data" / "sector_map.json"
+    existing: dict[str, str] = {}
+    to_map = raw_sectors
+
     if map_file.exists():
         existing = json.loads(map_file.read_text())
-        already = set(existing.keys())
-        new = [s for s in raw_sectors if s not in already]
-        if not new:
+        # Only ask the LLM about labels we have not already resolved.
+        to_map = [s for s in raw_sectors if s not in existing]
+        if not to_map:
             print(f"All {len(raw_sectors)} sectors already mapped in {map_file}")
-            # Show distribution
             canonical = sorted(set(existing.values()))
             print(f"\n{len(canonical)} canonical sectors:")
             for c in canonical:
                 count = sum(1 for v in existing.values() if v == c)
                 print(f"  {c}: {count} raw names")
             return
-        print(f"{len(new)} new sectors to map (keeping {len(already)} existing)")
+        print(f"{len(to_map)} new sectors to map (keeping {len(existing)} existing)")
 
     print("Calling LLM for sector normalization...")
-    mapping = build_sector_map(raw_sectors)
+    # Merge rather than overwrite: the previous version re-mapped every label
+    # and replaced the file wholesale, despite promising to keep the existing
+    # entries — churning already-good mappings on every run.
+    mapping = {**existing, **build_sector_map(to_map)}
 
     map_file.write_text(json.dumps(mapping, indent=2, ensure_ascii=False))
-    print(f"\nSaved {len(mapping)} mappings to {map_file}")
+    print(f"\nSaved {len(mapping)} mappings to {map_file} "
+          f"({len(mapping) - len(existing)} new)")
 
     # Show distribution
     canonical = sorted(set(mapping.values()))

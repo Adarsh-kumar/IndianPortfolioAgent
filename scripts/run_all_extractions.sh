@@ -6,11 +6,17 @@
 #   sudo pmset -a disablesleep 1   # run once before launching
 #   nohup bash scripts/run_all_extractions.sh > logs/run_all.log 2>&1 &
 #
+# Pass --force to discard existing progress and re-extract from scratch:
+#   nohup bash scripts/run_all_extractions.sh --force > logs/run_all.log 2>&1 &
+#
 # The script will re-enable sleep automatically when done (or on error/Ctrl-C).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 mkdir -p logs
+
+# Forward any flags (e.g. --force) through to the extract command.
+EXTRA_ARGS="$*"
 
 # --- Re-enable sleep on exit (normal, error, or signal) ---
 cleanup() {
@@ -33,7 +39,7 @@ for pdf in "${PDFS[@]}"; do
   echo "========================================" | tee -a "$log"
   echo "[$(date)] Starting extraction: $pdf" | tee -a "$log"
   echo "========================================" | tee -a "$log"
-  .venv/bin/python -m indian_portfolio_agent.cli.ingest extract --pdf "$pdf" >> "$log" 2>&1
+  .venv/bin/python -m indian_portfolio_agent.cli.ingest extract --pdf "$pdf" ${EXTRA_ARGS:-} >> "$log" 2>&1
   echo "[$(date)] Finished: $pdf (exit=$?)" | tee -a "$log"
   echo "" | tee -a "$log"
 done

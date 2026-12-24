@@ -27,6 +27,11 @@ from indian_portfolio_agent.parse.pdf import PageContent, FontProfile, extract_p
 
 MIN_SECTION_CHARS = 300  # merge sections shorter than this into the next
 
+# A heading font must be at least this much larger than body text before it is
+# allowed to start a new section.  Anything closer to body size is treated as an
+# inline sub-heading.
+SECTION_BREAK_SIZE_RATIO = 1.15
+
 # Page marker (used by downstream consumers to track page numbers)
 _PAGE_RE = re.compile(r"\[page\s+(\d+)\]")
 
@@ -73,7 +78,9 @@ def split_into_sections(
     """
     # ── If caller gives us raw bytes, use the full font-aware pipeline ──
     if isinstance(text_or_bytes, bytes):
-        pages, profile = extract_pages(text_or_bytes, extract_tables=False)
+        # extract_tables=True: policy documents carry their hard numbers in
+        # tables.  These were being extracted and then thrown away.
+        pages, profile = extract_pages(text_or_bytes, extract_tables=True)
         return _split_from_pages(pages, profile, doc_type, doc_id, year)
 
     # ── Legacy path: text string (e.g. from tests) ──
@@ -93,19 +100,33 @@ def _split_from_pages(
 ) -> list[dict]:
     """Walk PageContent blocks and split on heading boundaries."""
 
-    # Determine the maximum heading level that should trigger a new section.
-    # We want chapters + sections, but NOT every sub-sub-heading.
-    # Strategy: split on the top 3 heading levels at most.
-    max_split_level = min(3, len(profile.heading_sizes)) if profile.heading_sizes else 1
+    # Which heading levels may start a new section?
+    #
+    # Counting levels ("the top 3") is wrong: whether the 3rd-largest heading
+    # font is a chapter title or near-body emphasis depends entirely on the
+    # document.  In echapter_2023 the sizes were [24.0, 14.0, 11.0] against
+    # 10.0pt body text, so 11.0pt — 10% above body — became a section break and
+    # shattered the document into 851 sections (~100 for every other year).
+    #
+    # Decide on font size relative to body text instead.
+    breakable = [
+        sz for sz in profile.heading_sizes
+        if sz >= profile.body_size * SECTION_BREAK_SIZE_RATIO
+    ]
+    if not breakable and profile.heading_sizes:
+        # No heading is clearly larger than body — fall back to the largest.
+        breakable = [profile.heading_sizes[0]]
+    max_split_level = len(breakable) if breakable else 1
 
     sections: list[dict] = []
     current_heading = "Preamble"
     current_level = 99
     current_parts: list[str] = []
     current_pages: set[int] = set()
+    has_tables = False
 
     def _flush() -> None:
-        nonlocal current_parts, current_pages
+        nonlocal current_parts, current_pages, has_tables
         body = "\n".join(current_parts).strip()
         if not body:
             return
@@ -120,9 +141,11 @@ def _split_from_pages(
             "page_range": [sorted_pages[0], sorted_pages[-1]] if sorted_pages else [],
             "raw_text": body,
             "char_count": len(body),
+            "has_tables": has_tables,
         })
         current_parts = []
         current_pages = set()
+        has_tables = False
 
     for page in pages:
         for blk in page.blocks:
@@ -153,6 +176,15 @@ def _split_from_pages(
                 current_parts.append(blk.text)
                 current_pages.add(page.page_num)
 
+        # Append this page's tables to whichever section is open, so the
+        # numbers they carry reach the extraction LLM.
+        for table_md in page.tables_md:
+            if not current_parts:
+                current_parts.append(f"[page {page.page_num}]")
+            current_parts.append(table_md)
+            current_pages.add(page.page_num)
+            has_tables = True
+
     _flush()  # last section
 
     # Merge tiny sections into the following section
@@ -170,12 +202,20 @@ def _merge_small_sections(sections: list[dict], min_chars: int = MIN_SECTION_CHA
 
     for sec in sections:
         if carry is not None:
-            # Prepend the carried section's text into this one
+            # Prepend the carried section's text into this one.  Keep the
+            # carried heading in the body and in merged_headings: dropping it
+            # loses the only label for that content, and hides it from the
+            # non-content (glossary/annex) skip check.
+            merged_headings = list(carry.get("merged_headings", []))
+            if carry.get("heading"):
+                merged_headings.append(carry["heading"])
+            merged_headings.extend(sec.get("merged_headings", []))
             sec = {
                 **sec,
                 "raw_text": carry["raw_text"] + "\n\n" + sec["raw_text"],
                 "char_count": carry["char_count"] + sec["char_count"],
                 "page_range": _merge_page_ranges(carry.get("page_range", []), sec.get("page_range", [])),
+                "merged_headings": merged_headings,
             }
             carry = None
 
@@ -188,11 +228,16 @@ def _merge_small_sections(sections: list[dict], min_chars: int = MIN_SECTION_CHA
     if carry is not None:
         if merged:
             prev = merged[-1]
+            tail_headings = list(prev.get("merged_headings", []))
+            if carry.get("heading"):
+                tail_headings.append(carry["heading"])
+            tail_headings.extend(carry.get("merged_headings", []))
             merged[-1] = {
                 **prev,
                 "raw_text": prev["raw_text"] + "\n\n" + carry["raw_text"],
                 "char_count": prev["char_count"] + carry["char_count"],
                 "page_range": _merge_page_ranges(prev.get("page_range", []), carry.get("page_range", [])),
+                "merged_headings": tail_headings,
             }
         else:
             merged.append(carry)

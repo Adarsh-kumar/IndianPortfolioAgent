@@ -81,7 +81,10 @@ Key Risks:
 Web Sources (10): pib.gov.in, economictimes.com, pharma-dept.gov.in
 ```
 
-Every claim is traced back to either a specific Economic Survey chapter/page or a cited web source.
+Every claim is traced back to either a specific Economic Survey section or a cited
+web source. `source_pages` is narrowed to the pages spanned by the supporting text
+where that text can be located, and otherwise falls back to the source section's
+full page range — so treat it as a locator, not a precise citation.
 
 ---
 
@@ -125,6 +128,19 @@ gap_analysis → web_research → sector_analysis → report
 
 4. **Report** (`report_node`): Results are saved as a JSON artifact in `outputs/` with full citation trails.
 
+Each sector result also carries an **evidence stage** (0-4: none / announced / funded / converting / earnings confirmed), an execution score, and a maximum position size. The model scores four evidence questions 0-3 with cited figures; code derives the stage, so the same evidence always gives the same stage. See [docs/rebalancing.md](docs/rebalancing.md).
+
+### Phase 4: Portfolio rebalancing
+
+Upload a Groww holdings statement and the API sorts each holding into a **sleeve** (core, policy, option, ballast), compares the portfolio with targets for your risk band (low / medium / high), and flags drift, over-sized positions and concentration:
+
+```bash
+curl -X POST localhost:8000/api/rebalance -H 'content-type: application/json' \
+  -d '{"risk_band": "medium", "external_values": {"ballast": 250000}}'
+```
+
+`external_values` is the rupee value you hold outside the statement (FDs, debt funds, gold), by sleeve. Rebalancing is on bands (the 5/25 rule), reviewed quarterly, with new money used before selling. Position sizes follow the evidence stage, so you scale into a policy as it is actually executed rather than when it is announced. Full design, limits and next steps: [docs/rebalancing.md](docs/rebalancing.md).
+
 ---
 
 ## Project Layout
@@ -136,6 +152,22 @@ IndianPortfolioAgent/
 │   │   ├── ingest.py              # Phase 1: PDF → structured JSON + ChromaDB
 │   │   ├── analyse.py             # Phase 3: run investability analysis
 │   │   └── run_demo.py            # Minimal wiring test
+│   ├── analysis/
+│   │   └── evidence.py            # Evidence scores -> stage, execution score, position cap
+│   ├── api/
+│   │   ├── app.py                 # FastAPI app: holdings upload, portfolio, rebalance, sleeves
+│   │   └── schemas.py             # Request/response models
+│   ├── db/
+│   │   └── models.py              # SQLAlchemy models (snapshots, holdings, securities, sleeves)
+│   ├── portfolio/
+│   │   ├── parser.py              # Groww holdings statement parser
+│   │   ├── sectors.py             # ISIN -> canonical sector (LLM)
+│   │   ├── service.py             # Portfolio views (weights, P&L, sector weights)
+│   │   ├── allocation.py          # Sleeves, targets by risk band, limits
+│   │   ├── risk.py                # Effective bets, risk contribution, 5/25 band test
+│   │   ├── sleeves.py             # Latest sector analysis; default sleeve per holding
+│   │   ├── rebalance.py           # Pure rebalance report builder
+│   │   └── rebalance_service.py   # Loads from the DB, calls the builder
 │   ├── graph/
 │   │   ├── state.py               # LangGraph state (TypedDict)
 │   │   ├── nodes.py               # gap_analysis, web_research, sector_analysis, report
@@ -158,12 +190,13 @@ IndianPortfolioAgent/
 │   ├── vector_db/                 # ChromaDB persistent storage
 │   ├── state/                     # extraction_state.json
 │   └── sector_map.json            # LLM-generated sector name mapping
+├── tests/                         # pytest suite (parsing, extraction, retrieval, portfolio, rebalance)
+├── docs/                          # corpus_acquisition.md, rebalancing.md
 ├── outputs/                       # Analysis run results (JSON)
 ├── policy_docs/                   # Source PDFs (economic_survey/, niti_aayog/)
 ├── scripts/
 │   ├── run_all_extractions.sh     # Batch extraction for all years
-│   ├── normalize_sectors.py       # Generate sector_map.json
-│   └── test_phase2_pipeline.py    # Integration tests
+│   └── normalize_sectors.py       # Generate sector_map.json
 └── pyproject.toml
 ```
 
@@ -180,10 +213,11 @@ pip install -e .
 
 ### 2. Set up OpenRouter
 
-Create a `.env` file with your API key:
+Create a `.env` file with your API key. Note the `IPA_` prefix — settings are
+read with `env_prefix="IPA_"`, so an unprefixed variable is ignored:
 
 ```
-OPENROUTER_API_KEY=sk-or-v1-...
+IPA_OPENROUTER_API_KEY=sk-or-v1-...
 ```
 
 ### 3. Get the data
@@ -213,7 +247,18 @@ The Economic Survey PDFs must be placed manually in `policy_docs/economic_survey
 python -m indian_portfolio_agent.cli.ingest extract
 ```
 
-This runs the full pipeline: font-aware section splitting → LLM extraction → ChromaDB indexing. Use `--force` to re-extract from scratch.
+This runs the full pipeline: font-aware section splitting → LLM extraction → ChromaDB indexing.
+
+Extraction is resumable and fails loudly. A batch whose response cannot be read
+is left un-checkpointed and the document is marked `partial`, so simply re-running
+the command retries only the gaps. Use `--force` to discard progress and re-extract
+from scratch, and `--pdf <name>` to process a single document.
+
+To rebuild the vector index from the extracted JSON without re-calling the LLM:
+
+```bash
+python -m indian_portfolio_agent.cli.ingest reindex
+```
 
 ### 5. Run analysis
 
@@ -251,6 +296,23 @@ By extracting structured records upfront, all of this becomes a database query o
 
 **Why gap-targeted web research instead of a generic search?**
 If the dossier already has 50 records on a sector's PLI scheme execution, searching again for "PLI scheme status" wastes API calls and duplicates information. The gap analysis step identifies what's *missing* (e.g., "no FDI data for 2025") and generates queries only for those gaps.
+
+---
+
+## Testing
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
+
+The suite covers the ingestion failure modes directly: truncated-response salvage,
+unreadable responses being reported as failures rather than empty results,
+section-header propagation across sub-split windows, the font-size threshold that
+decides section boundaries, running-header detection, checkpoint/resume behaviour,
+and the dossier's prompt budget.
+
+The rebalancing tests (`test_evidence.py`, `test_risk.py`, `test_sleeves.py`, `test_rebalance.py`) are pure Python with hand-worked expected numbers. `test_rebalance_api.py` exercises the endpoints with SQLite and FastAPI's test client. See "Verification status" in [docs/rebalancing.md](docs/rebalancing.md) for what has and has not been run.
 
 ---
 

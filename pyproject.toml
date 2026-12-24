@@ -1,0 +1,69 @@
+[project]
+name = "indian-portfolio-agent"
+version = "0.1.0"
+description = "Systematic (offline) portfolio research agent for the Indian market (LangGraph)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "IndianPortfolioAgent" }]
+
+dependencies = [
+  # Orchestration + LLM
+  "langgraph>=0.2.0",
+  "langchain-core>=0.3.0",
+
+  # Config
+  "pydantic>=2.0.0",
+  "pydantic-settings>=2.0.0",
+  "python-dotenv>=1.0.0",
+
+  # Data + parsing
+  "requests>=2.31.0",
+  "beautifulsoup4>=4.12.0",
+  "pymupdf>=1.24.0",
+  "pdfplumber>=0.10.0",
+  "chromadb>=0.4.0",
+
+  # Portfolio app: API, storage, statement parsing
+  "fastapi>=0.115.0",
+  "uvicorn>=0.30.0",
+  "python-multipart>=0.0.9",
+  "sqlalchemy>=2.0.0",
+  "alembic>=1.13.0",
+  "openpyxl>=3.1.0",
+  "truststore>=0.9.0",  # corpus downloader verifies TLS with the OS trust store
+
+  # Utils
+  "rich>=13.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+  "httpx>=0.27.0",
+  "ruff>=0.5.0",
+  "mypy>=1.10.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/indian_portfolio_agent"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W", "UP"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+

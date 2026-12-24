@@ -3,6 +3,7 @@ from .openrouter import (
     ChatResponse,
     Citation,
     OpenRouterError,
+    OpenRouterRetryableError,
     openrouter_chat,
     openrouter_chat_rich,
 )
@@ -12,7 +13,7 @@ __all__ = [
     "ChatResponse",
     "Citation",
     "OpenRouterError",
+    "OpenRouterRetryableError",
     "openrouter_chat",
     "openrouter_chat_rich",
 ]
-

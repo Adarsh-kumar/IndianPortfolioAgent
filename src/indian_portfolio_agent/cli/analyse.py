@@ -25,7 +25,9 @@ def main():
     parser = argparse.ArgumentParser(
         description="Run investability analysis for Indian sectors"
     )
-    group = parser.add_mutually_exclusive_group(required=True)
+    # Not required=True: --list is a standalone action and must not demand a
+    # sector selection alongside it.
+    group = parser.add_mutually_exclusive_group()
     group.add_argument(
         "--sector", nargs="+",
         help="One or more canonical sector names to analyse",
@@ -54,8 +56,10 @@ def main():
 
     if args.all_sectors:
         sectors = all_canonical_sectors()
-    else:
+    elif args.sector:
         sectors = args.sector
+    else:
+        parser.error("one of the arguments --sector --all --list is required")
 
     # Set verbose flag before importing graph nodes
     if args.verbose:
@@ -87,6 +91,9 @@ def main():
     table.add_column("Rating", style="bold")
     table.add_column("Confidence", style="magenta")
     table.add_column("Horizon", style="green")
+    table.add_column("Stage", style="cyan")
+    table.add_column("Macro Axes", style="yellow")
+    table.add_column("Max pos %", justify="right")
     table.add_column("Tailwinds", style="dim", max_width=40)
     table.add_column("Headwinds", style="dim", max_width=40)
 
@@ -106,6 +113,10 @@ def main():
             f"[{color}]{rating}[/{color}]",
             dive.get("confidence", "?"),
             dive.get("time_horizon", "?"),
+            f'{dive.get("evidence_stage", "?")} {dive.get("stage_name", "")}'.strip(),
+            f'{dive.get("axis_regime", "?")} ({dive.get("net_macro_score", "?")})'
+            if "axis_regime" in dive else "?",
+            str(dive.get("max_position_pct", "?")),
             "; ".join(dive.get("tailwinds", [])[:2]),
             "; ".join(dive.get("headwinds", [])[:2]),
         )
@@ -120,6 +131,25 @@ def main():
         console.print(f"{'='*60}")
         console.print(f"[bold]Rating:[/bold] {dive.get('rating', '?')} ({dive.get('confidence', '?')} confidence)")
         console.print(f"[bold]Horizon:[/bold] {dive.get('time_horizon', '?')}")
+        console.print(
+            f"[bold]Evidence stage:[/bold] {dive.get('evidence_stage', '?')} "
+            f"({dive.get('stage_name', '?')}), execution score {dive.get('execution_score', '?')}/100, "
+            f"max single position {dive.get('max_position_pct', '?')}%"
+        )
+        for note in dive.get('stage_notes', []):
+            console.print(f"  [dim]note: {note}[/dim]")
+        if "macro_axes" in dive:
+            axes_str = ", ".join(
+                f"{k}={v.get('score', 0):+d}"
+                for k, v in dive["macro_axes"].items()
+            )
+            console.print(
+                f"[bold]Macro axes:[/bold] {dive.get('axis_regime', '?')} "
+                f"(net {dive.get('net_macro_score', '?')}/100, multiplier {dive.get('axis_cap_multiplier', '?')}x; "
+                f"{axes_str})"
+            )
+            for note in dive.get("axis_notes", []):
+                console.print(f"  [dim]axis note: {note}[/dim]")
         console.print(f"\n[bold]Policy Trajectory:[/bold]\n  {dive.get('policy_trajectory', 'N/A')}")
         console.print(f"\n[bold]Rationale:[/bold]\n  {dive.get('rationale', 'N/A')}")
 

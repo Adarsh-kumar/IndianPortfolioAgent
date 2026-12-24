@@ -62,6 +62,58 @@ class FontProfile:
 
 _NOISE_RE = re.compile(r"^[\d\s\.\,\-\+\%\$\₹\/\(\)]+$")  # pure numeric / axis labels
 
+# A short margin string must appear on at least this fraction of pages (and this
+# many pages) before it counts as running furniture rather than real content.
+_MARGIN_REPEAT_FRACTION = 0.05
+_MARGIN_REPEAT_MIN_PAGES = 3
+
+
+def _normalise_margin_text(text: str) -> str:
+    """Normalise margin text so per-page numbering does not defeat matching."""
+    collapsed = re.sub(r"\s+", " ", text.strip().lower())
+    return re.sub(r"\d+", "#", collapsed)
+
+
+def _sample_page_indices(n_pages: int, sample_pages: int) -> list[int]:
+    """Pick page indices spread across the whole document.
+
+    Sampling only the first N pages profiles the front matter (cover, contents)
+    of a 400-700 page report rather than its body.
+    """
+    if n_pages <= sample_pages:
+        return list(range(n_pages))
+    stride = n_pages / sample_pages
+    return sorted({min(int(i * stride), n_pages - 1) for i in range(sample_pages)})
+
+
+def _collect_repeated_margin_texts(
+    doc: pymupdf.Document, n_pages: int
+) -> frozenset[str]:
+    """Find short top/bottom-of-page strings that repeat across many pages."""
+    counts: dict[str, int] = {}
+    for pg_idx in range(n_pages):
+        page = doc[pg_idx]
+        height = page.rect.height
+        seen_on_page: set[str] = set()
+        for blk in page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_WHITESPACE)["blocks"]:
+            if blk["type"] != 0:
+                continue
+            y_top, y_bottom = blk["bbox"][1], blk["bbox"][3]
+            if not (y_top < height * 0.05 or y_bottom > height * 0.95):
+                continue
+            text = "".join(
+                span.get("text", "")
+                for line in blk.get("lines", [])
+                for span in line.get("spans", [])
+            ).strip()
+            if text and len(text) < 80:
+                seen_on_page.add(_normalise_margin_text(text))
+        for key in seen_on_page:
+            counts[key] = counts.get(key, 0) + 1
+
+    threshold = max(_MARGIN_REPEAT_MIN_PAGES, int(n_pages * _MARGIN_REPEAT_FRACTION))
+    return frozenset(text for text, count in counts.items() if count >= threshold)
+
 
 def _detect_font_profile(doc: pymupdf.Document, sample_pages: int = 60) -> FontProfile:
     """
@@ -71,8 +123,7 @@ def _detect_font_profile(doc: pymupdf.Document, sample_pages: int = 60) -> FontP
     size_char_counts: dict[float, int] = {}
     size_bold_counts: dict[float, int] = {}
 
-    n_pages = min(sample_pages, len(doc))
-    for pg_idx in range(n_pages):
+    for pg_idx in _sample_page_indices(len(doc), sample_pages):
         page = doc[pg_idx]
         for blk in page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_WHITESPACE)["blocks"]:
             if blk["type"] != 0:  # skip images
@@ -137,6 +188,16 @@ def _detect_font_profile(doc: pymupdf.Document, sample_pages: int = 60) -> FontP
 # Block role classification
 # ---------------------------------------------------------------------------
 
+def _is_heading_size(font_size: float, profile: FontProfile, tol: float = 0.3) -> bool:
+    """Match a block's font size against the heading hierarchy, with tolerance.
+
+    A block's size is the median across its spans and need not land exactly on
+    a value in ``heading_sizes``; exact float membership silently demoted such
+    headings to body text.
+    """
+    return any(abs(font_size - sz) <= tol for sz in profile.heading_sizes)
+
+
 def _classify_block(
     text: str,
     font_size: float,
@@ -144,6 +205,7 @@ def _classify_block(
     bbox: tuple[float, float, float, float],
     page_height: float,
     profile: FontProfile,
+    repeated_margin_texts: frozenset[str] = frozenset(),
 ) -> BlockRole:
     """Assign a semantic role to a text block based on font metrics + position."""
 
@@ -159,18 +221,24 @@ def _classify_block(
     if font_size < profile.body_threshold * 0.85:
         return "noise"
 
-    # 3. Top-of-page running headers (first 5% of page)
-    y_top = bbox[1]
-    if y_top < page_height * 0.05 and len(stripped) < 80:
-        return "page_header"
+    # 3/4. Running headers and footers.
+    #
+    # Position alone is not enough: a chapter title sits at the top of its first
+    # page and was being discarded as a running header, destroying exactly the
+    # headings the splitter depends on.  Only treat margin text as furniture if
+    # it actually repeats across pages, or is a bare page number.
+    y_top, y_bottom = bbox[1], bbox[3]
+    in_top_margin = y_top < page_height * 0.05
+    in_bottom_margin = y_bottom > page_height * 0.95
 
-    # 4. Bottom-of-page footers / page numbers (last 5% of page)
-    y_bottom = bbox[3]
-    if y_bottom > page_height * 0.95 and len(stripped) < 80:
-        return "page_footer"
+    if (in_top_margin or in_bottom_margin) and len(stripped) < 80:
+        if _normalise_margin_text(stripped) in repeated_margin_texts:
+            return "page_header" if in_top_margin else "page_footer"
+        if _NOISE_RE.match(stripped):  # bare page number / rule
+            return "page_header" if in_top_margin else "page_footer"
 
     # 5. Heading detection via font hierarchy
-    if font_size in profile.heading_sizes:
+    if _is_heading_size(font_size, profile):
         # Guard: short numeric-only text at heading font sizes = page numbers, not headings
         if _NOISE_RE.match(stripped) and len(stripped) < 10:
             return "page_footer"
@@ -198,6 +266,38 @@ def _classify_block(
 # ---------------------------------------------------------------------------
 # Table extraction (pdfplumber)
 # ---------------------------------------------------------------------------
+
+def _sort_reading_order(blocks: list[dict], page_width: float) -> list[dict]:
+    """Order blocks the way a human reads them: column, then top-to-bottom.
+
+    PyMuPDF returns blocks in the PDF's internal order, which interleaves the
+    columns of a two-column layout and scrambles sentences before the LLM ever
+    sees them.  Detect a two-column page and sort within each column.
+    """
+    text_blocks = [b for b in blocks if b.get("type") == 0]
+    if len(text_blocks) < 4:
+        return blocks
+
+    mid = page_width / 2
+    # Two-column only if blocks sit clearly on both sides without straddling.
+    left = [b for b in text_blocks if b["bbox"][2] <= mid * 1.05]
+    right = [b for b in text_blocks if b["bbox"][0] >= mid * 0.95]
+    straddling = len(text_blocks) - len(left) - len(right)
+
+    if len(left) >= 2 and len(right) >= 2 and straddling <= len(text_blocks) * 0.2:
+        others = [
+            b for b in text_blocks
+            if b not in left and b not in right
+        ]
+        # Full-width blocks (titles, tables) first, then each column in turn.
+        return (
+            sorted(others, key=lambda b: b["bbox"][1])
+            + sorted(left, key=lambda b: b["bbox"][1])
+            + sorted(right, key=lambda b: b["bbox"][1])
+        )
+
+    return sorted(text_blocks, key=lambda b: (b["bbox"][1], b["bbox"][0]))
+
 
 def _extract_tables_as_markdown(pdf_bytes: bytes, page_indices: list[int]) -> dict[int, list[str]]:
     """
@@ -298,6 +398,10 @@ def extract_pages(
     if max_pages is not None:
         n_pages = min(n_pages, max_pages)
 
+    # Step 2b: Identify genuine running headers/footers by repetition, so that
+    # one-off margin text (chapter titles) survives as content.
+    repeated_margin_texts = _collect_repeated_margin_texts(doc, n_pages)
+
     # Step 3: Extract tables via pdfplumber (if enabled)
     tables_by_page: dict[int, list[str]] = {}
     if extract_tables:
@@ -317,6 +421,7 @@ def extract_pages(
         )
 
         raw_blocks = page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_WHITESPACE)["blocks"]
+        raw_blocks = _sort_reading_order(raw_blocks, rect.width)
 
         for blk in raw_blocks:
             if blk["type"] != 0:  # skip image blocks
@@ -354,7 +459,10 @@ def extract_pages(
             is_bold = bold_chars > total_chars * 0.5 if total_chars > 0 else False
             bbox = tuple(blk["bbox"])
 
-            role = _classify_block(full_text, avg_size, is_bold, bbox, rect.height, profile)
+            role = _classify_block(
+                full_text, avg_size, is_bold, bbox, rect.height, profile,
+                repeated_margin_texts,
+            )
             if role == "noise":
                 continue
 

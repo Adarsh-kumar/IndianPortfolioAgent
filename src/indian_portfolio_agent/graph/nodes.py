@@ -5,6 +5,16 @@ from typing import Any
 
 import chromadb
 
+from indian_portfolio_agent.analysis.axes import (
+    AXES_PROMPT,
+    AXES_SCHEMA_FRAGMENT,
+    apply_axes,
+)
+from indian_portfolio_agent.analysis.evidence import (
+    EVIDENCE_PROMPT,
+    EVIDENCE_SCHEMA_FRAGMENT,
+    apply_evidence,
+)
 from indian_portfolio_agent.graph.state import ResearchState
 from indian_portfolio_agent.llm import ChatMessage, OpenRouterError, openrouter_chat
 from indian_portfolio_agent.retrieve.dossier import retrieve_sector_dossier
@@ -15,6 +25,22 @@ from indian_portfolio_agent.retrieve.web_research import (
 )
 from indian_portfolio_agent.store import ensure_dirs
 
+def open_records_collection():
+    """Open the structured_records collection for reading.
+
+    Passes the same embedding function used at index time, which the dossier's
+    relevance ranking needs in order to embed its query text.
+    """
+    from indian_portfolio_agent.cli.ingest import get_embedding_function
+
+    paths = ensure_dirs()
+    client = chromadb.PersistentClient(path=str(paths.data_dir / "vector_db"))
+    return client.get_collection(
+        name="structured_records",
+        embedding_function=get_embedding_function(),
+    )
+
+
 # Model used for the investability reasoning step (frontier-class).
 REASONING_MODEL = "openai/gpt-4.1"
 # Cheap model for gap analysis (planning step).
@@ -23,7 +49,7 @@ PLANNING_MODEL = "openai/gpt-4.1-mini"
 # Module-level verbose flag — toggled by CLI --verbose
 VERBOSE = False
 
-_INVESTABILITY_SYSTEM = """\
+_INVESTABILITY_BASE = """\
 You are a senior macro-economic research analyst specialising in the Indian economy.
 
 You will receive TWO context blocks for a single sector:
@@ -58,7 +84,8 @@ both sources:
 5. **Confidence** — LOW | MEDIUM | HIGH  (how much evidence supports the rating)
 
 6. **Time Horizon** — NEAR_TERM (1y) | MEDIUM_TERM (1-3y) | LONG_TERM (3-5y)
-
+@@EVIDENCE_PROMPT@@
+@@AXES_PROMPT@@
 IMPORTANT:
 - Include specific numbers, statistics, and scheme names from BOTH sources.
 - Where Source A (policy intent) and Source B (ground truth) conflict, highlight
@@ -76,9 +103,21 @@ Return STRICT JSON matching this schema exactly:
   "time_horizon": "NEAR_TERM | MEDIUM_TERM | LONG_TERM",
   "rationale": "string (detailed 4-6 sentence investment thesis with evidence)",
   "key_risks": ["string (specific)", ...],
-  "data_gaps": ["string (what important data was missing or uncertain)", ...]
+  "data_gaps": ["string (what important data was missing or uncertain)", ...],
+@@EVIDENCE_SCHEMA@@,
+@@AXES_SCHEMA@@
 }
 """
+
+# The evidence and axis sections live in analysis/ so their wording and the
+# code that scores them stay together.
+_INVESTABILITY_SYSTEM = (
+    _INVESTABILITY_BASE
+    .replace("@@EVIDENCE_PROMPT@@", EVIDENCE_PROMPT)
+    .replace("@@EVIDENCE_SCHEMA@@", EVIDENCE_SCHEMA_FRAGMENT)
+    .replace("@@AXES_PROMPT@@", AXES_PROMPT)
+    .replace("@@AXES_SCHEMA@@", AXES_SCHEMA_FRAGMENT)
+)
 
 
 # ── Gap Analysis Prompt ───────────────────────────────────────────────────
@@ -92,10 +131,10 @@ an investment recommendation, and generate TARGETED web search queries to fill g
 
 Evaluate data completeness across these dimensions:
 - market_size: Do we have ₹ figures, growth rates, sector size?
-- regulatory_actions: Are price controls, licensing, compliance requirements mentioned?
+- regulatory_actions: Are price controls, SEBI/RBI/CERC rules, licensing, compliance requirements covered?
 - execution_status: For schemes/PLI — are outcomes, disbursements, actual results given?
-- private_sector_response: Industry perspective, not just govt view?
-- global_exposure: Trade data, import/export, tariff risks, FDI?
+- private_sector_response: Industry perspective, credit/rate impact, not just govt view?
+- global_exposure: Trade data, import dependence, export tariffs/FTAs, QCOs, anti-dumping, FDI?
 - recent_developments: Is there 2025-2026 data, or does it stop at older years?
 
 Return STRICT JSON:
@@ -134,39 +173,94 @@ def gap_analysis_node(state: ResearchState) -> dict[str, Any]:
     warnings = list(state.get("warnings", []))
     gap_analysis: dict[str, dict] = {}
 
-    paths = ensure_dirs()
-    db_path = paths.data_dir / "vector_db"
-    client = chromadb.PersistentClient(path=str(db_path))
+    try:
+        collection = open_records_collection()
+    except Exception:
+        collection = None
+        warnings.append("ChromaDB 'structured_records' unavailable; falling back to web-first research.")
 
     try:
-        collection = client.get_collection(name="structured_records")
+        from indian_portfolio_agent.analysis.policy_claims import (
+            active_claims_as_of,
+            load_house_policy_theses,
+            load_policy_claims,
+        )
+        from indian_portfolio_agent.analysis.policy_context import (
+            AnalystQueryConfig,
+            load_analyst_query_config,
+            render_query_template,
+        )
+        data_dir = ensure_dirs().data_dir
+        theses = load_house_policy_theses(data_dir / "house_policy_thesis.yaml")
+        as_of_str = str(state.get("as_of_date") or "")[:10] or "2026-12-31"
+        active_claims = active_claims_as_of(load_policy_claims(data_dir / "policy_claims.yaml"), as_of_str)
+        analyst_cfg = load_analyst_query_config(data_dir / "analyst_query_config.yaml")
     except Exception:
-        warnings.append("No 'structured_records' collection. Run 'ingest reindex' first.")
-        return {"gap_analysis": {}, "warnings": warnings}
+        from indian_portfolio_agent.analysis.policy_context import (
+            AnalystQueryConfig,
+            render_query_template,
+        )
+        theses = {}
+        active_claims = []
+        analyst_cfg = AnalystQueryConfig.empty()
+        as_of_str = "2026-12-31"
 
     for sector in sector_universe:
         print(f"\n{'─'*50}")
         print(f"Gap analysis: {sector}")
         print(f"{'─'*50}")
 
-        dossier_text, records = retrieve_sector_dossier(sector, collection)
+        dossier_text, records = (
+            retrieve_sector_dossier(sector, collection)
+            if collection is not None
+            else ("", [])
+        )
+        sec_claims = [c for c in active_claims if c.sector == sector][:4]
+        sec_thesis = theses.get(sector)
+        sec_tuning = analyst_cfg.sectors.get(sector)
+        tuned_queries = [
+            render_query_template(t, sector=sector, year=as_of_str[:4])
+            for t in (sec_tuning.query_templates if sec_tuning else ())
+        ]
+        tuned_queries = [q for q in tuned_queries if q]
+        claim_lines = [
+            f"- [{c.source_type.upper()} {c.published_date} | {c.value_chain_role} | {c.direction}] "
+            f"{c.sub_theme}: {c.magnitude_note or c.exact_quote[:120]}"
+            for c in sec_claims
+        ]
+        policy_block = ""
+        if sec_thesis or claim_lines or (sec_tuning and sec_tuning.extra_focus):
+            policy_parts = []
+            if sec_thesis:
+                policy_parts.append(
+                    f"House Thesis: {sec_thesis.thesis_name} ({sec_thesis.structural_theme}): {sec_thesis.rationale.strip()}"
+                )
+            if claim_lines:
+                policy_parts.append("Active Official Claims to Verify:\n" + "\n".join(claim_lines))
+            if sec_tuning and sec_tuning.extra_focus:
+                policy_parts.append("Analyst Team Focus:\n" + "\n".join(f"- {x}" for x in sec_tuning.extra_focus))
+            policy_block = "\n\n--- ACTIVE POLICY THESIS & CLAIMS ---\n" + "\n".join(policy_parts)
 
         if not records:
-            # No static data at all — maximum gaps
+            # No static data at all — seed queries with analyst-tuned & policy-claim themes
+            claim_queries = [
+                f"India {sector} {c.sub_theme.replace('_', ' ')} {c.mechanism.replace('_', ' ')} execution 2025-2026"
+                for c in sec_claims[:2]
+            ]
+            combined = []
+            for q in [*tuned_queries, *claim_queries, f"India {sector} sector policy execution bottlenecks market demand 2025-2026"]:
+                if q and q not in combined:
+                    combined.append(q)
             gap_analysis[sector] = {
                 "data_confidence": "LOW",
-                "reasoning": "No policy records found for this sector.",
+                "reasoning": "No policy records found in vector DB for this sector.",
                 "missing_categories": [
                     "market_size", "regulatory_actions", "execution_status",
                     "private_sector_response", "global_exposure", "recent_developments",
                 ],
-                "targeted_queries": [
-                    f"India {sector} sector government policy schemes 2024-2026",
-                    f"India {sector} market size growth rate 2025",
-                    f"India {sector} industry challenges regulatory issues 2025",
-                ],
+                "targeted_queries": combined[:5],
             }
-            print(f"  -> No records. Confidence: LOW (will use broad queries)")
+            print(f"  -> No records. Confidence: LOW (seeded {len(combined[:5])} tuned/policy queries)")
             continue
 
         # Ask cheap LLM to assess gaps
@@ -175,6 +269,7 @@ def gap_analysis_node(state: ResearchState) -> dict[str, Any]:
             f"Records available: {len(records)} spanning "
             f"{len(set(r.get('year') for r in records))} years\n\n"
             f"--- POLICY DOSSIER ---\n{dossier_text}"
+            f"{policy_block}"
         )
 
         try:
@@ -190,6 +285,12 @@ def gap_analysis_node(state: ResearchState) -> dict[str, Any]:
 
             # Parse
             result = json.loads(content.strip())
+            if tuned_queries:
+                merged_q = []
+                for q in [*tuned_queries, *(result.get("targeted_queries") or [])]:
+                    if isinstance(q, str) and q.strip() and q.strip() not in merged_q:
+                        merged_q.append(q.strip())
+                result["targeted_queries"] = merged_q[:5]
             gap_analysis[sector] = result
             conf = result.get("data_confidence", "?")
             queries = result.get("targeted_queries", [])
@@ -238,6 +339,15 @@ def web_research_node(state: ResearchState) -> dict[str, Any]:
     warnings = list(state.get("warnings", []))
     gap_analysis = state.get("gap_analysis", {})
     web_research: dict[str, dict] = {}
+    if not state.get("allow_web", True):
+        warnings.append("Web research disabled (allow_web=False).")
+        return {
+            "web_research": {
+                s: {"text": "", "citations": [], "num_sources": 0, "mode": "disabled"}
+                for s in sector_universe
+            },
+            "warnings": warnings,
+        }
 
     for sector in sector_universe:
         print(f"\n{'─'*50}")
@@ -297,21 +407,36 @@ def _analyse_single_sector(
     sector: str,
     collection,
     web_context: str = "",
+    global_macro_brief: str = "",
 ) -> dict[str, Any] | None:
-    """Run investability analysis for one canonical sector with dual context."""
-    dossier_text, records = retrieve_sector_dossier(sector, collection)
+    """Run investability analysis for one canonical sector with dual or web-only context."""
+    dossier_text, records = (
+        retrieve_sector_dossier(sector, collection)
+        if collection is not None
+        else ("", [])
+    )
 
-    if not records:
+    if not records and not web_context:
         return None
 
-    # Build dual-context user prompt
-    user_parts = [
-        f"Sector: {sector}",
-        f"Policy records: {len(records)} data-points across "
-        f"{len(set(r.get('year') for r in records))} years.\n",
-        "--- SOURCE A: POLICY DOSSIER (Economic Survey) ---\n",
-        dossier_text,
-    ]
+    # Build dual-context user prompt (with optional GlobalMacroBrief + Source A + Source B)
+    user_parts = [f"Sector: {sector}"]
+    if global_macro_brief:
+        user_parts.append("\n--- GLOBAL MACRO BACKDROP (India + US + China) ---\n")
+        user_parts.append(global_macro_brief)
+
+    if records:
+        user_parts.extend([
+            f"\nPolicy records: {len(records)} data-points across "
+            f"{len(set(r.get('year') for r in records))} years.\n",
+            "--- SOURCE A: POLICY DOSSIER (Indexed Corpus) ---\n",
+            dossier_text,
+        ])
+    else:
+        user_parts.append(
+            "\n--- SOURCE A: POLICY DOSSIER ---\n"
+            "No indexed policy records for this sector; rely on Global Macro Backdrop and Source B.\n"
+        )
 
     if web_context:
         user_parts.append("\n--- SOURCE B: WEB RESEARCH (live data) ---\n")
@@ -344,7 +469,8 @@ def _analyse_single_sector(
             ChatMessage(role="user", content=user_prompt),
         ],
         model=REASONING_MODEL,
-        max_tokens=3000,
+        max_tokens=4800,  # headroom for evidence + macro_axes blocks
+        temperature=0.0,  # same evidence must give the same rating
     )
 
     if VERBOSE:
@@ -360,7 +486,12 @@ def _analyse_single_sector(
         if text.endswith("```"):
             text = text[:-3]
 
-    return json.loads(text)
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise json.JSONDecodeError("expected a JSON object", text, 0)
+    # Stage, execution score, macro axes, and position cap are derived by code
+    # from the model's cited evidence, not taken from the model.
+    return apply_axes(apply_evidence(parsed))
 
 
 def sector_analysis_node(state: ResearchState) -> dict[str, Any]:
@@ -380,17 +511,14 @@ def sector_analysis_node(state: ResearchState) -> dict[str, Any]:
     warnings = list(state.get("warnings", []))
     web_research = state.get("web_research", {})
 
-    paths = ensure_dirs()
-    db_path = paths.data_dir / "vector_db"
-    client = chromadb.PersistentClient(path=str(db_path))
-
     try:
-        collection = client.get_collection(name="structured_records")
+        collection = open_records_collection()
         print(f"\nChromaDB: {collection.count()} records")
     except Exception:
-        warnings.append("No 'structured_records' collection. Run 'ingest reindex' first.")
-        return {"sector_deep_dives": {}, "warnings": warnings}
+        collection = None
+        warnings.append("ChromaDB unavailable during sector analysis; using web/macro context only.")
 
+    macro_brief = state.get("global_macro_brief", "")
     sector_deep_dives: dict[str, dict] = {}
 
     for sector in sector_universe:
@@ -406,15 +534,22 @@ def sector_analysis_node(state: ResearchState) -> dict[str, Any]:
             print(f"  Web context: {web_sources} sources, {len(web_text)} chars")
 
         try:
-            result = _analyse_single_sector(sector, collection, web_context=web_text)
+            result = _analyse_single_sector(
+                sector, collection, web_context=web_text, global_macro_brief=macro_brief
+            )
             if result:
+                result["provenance"] = (
+                    "mixed" if (collection is not None and web_text) else ("web" if web_text else "indexed")
+                )
                 # Attach web citations to the result
                 if wr.get("citations"):
                     result["web_citations"] = wr["citations"]
                 sector_deep_dives[sector] = result
                 rating = result.get("rating", "?")
                 conf = result.get("confidence", "?")
-                print(f"  -> {rating} (confidence: {conf})")
+                print(f"  -> {rating} (confidence: {conf}) | stage {result.get('evidence_stage')} "
+                      f"({result.get('stage_name')}) | axes {result.get('axis_regime')} "
+                      f"({result.get('net_macro_score')}), max position {result.get('max_position_pct')}%")
             else:
                 warnings.append(f"No records found for sector: {sector}")
                 print(f"  -> SKIP (no records)")

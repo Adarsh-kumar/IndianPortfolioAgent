@@ -7,6 +7,7 @@ the real world — market figures, regulatory actions, industry reporting.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -14,6 +15,7 @@ from indian_portfolio_agent.llm import (
     ChatMessage,
     ChatResponse,
     Citation,
+    openrouter_chat,
     openrouter_chat_rich,
 )
 
@@ -173,3 +175,119 @@ def format_web_research_for_prompt(result: WebResearchResult) -> str:
                 lines.append(f"  • [{c.title}]({c.url})")
 
     return "\n".join(lines)
+
+
+def _strip_json_fences(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1]
+        if text.endswith("```"):
+            text = text[:-3]
+    return text.strip()
+
+
+def research_global_macro(as_of_date: str) -> dict[str, Any]:
+    """Gather latest India + US + China macro indicators and policy notes via web search."""
+    query = (
+        f"Gather the latest authoritative macro-economic indicators and policy updates as of {as_of_date} "
+        "across India, the United States, and China:\n"
+        "1. Rates & inflation: US 10Y Treasury yield %, Fed Funds rate %, India 10Y G-Sec yield %, "
+        "RBI Repo rate %, India CPI YoY %.\n"
+        "2. Liquidity, FX & flows: DXY index, USD/INR rate, USD/INR YoY % change, US High-Yield OAS (bps), "
+        "recent 90-day net FPI equity flows in India (INR crore).\n"
+        "3. Domestic growth & credit: India bank credit growth YoY %, India Manufacturing PMI, Union govt capex YoY %.\n"
+        "4. China & commodities: Brent crude (USD/bbl), China PPI YoY %, USD/CNY, US ISM Manufacturing PMI.\n"
+        "5. Brief 1-2 line policy notes for India (RBI/Budget/DGTR), US (Fed/tariffs/BIS), and China (stimulus/rebates/export controls)."
+    )
+    system = (
+        "You are a macro research assistant. Use web search to find current authoritative figures "
+        "(RBI, MOSPI, FRED, Fed, NSDL, NBS/TradingEconomics). Never invent numbers; use null if unavailable."
+    )
+    search_resp = openrouter_chat_rich(
+        messages=[ChatMessage(role="system", content=system), ChatMessage(role="user", content=query)],
+        model=WEB_RESEARCH_MODEL,
+        max_tokens=3000,
+        json_mode=False,
+        plugins=[{
+            "id": "web",
+            "max_results": 10,
+            "include_domains": [
+                "rbi.org.in", "pib.gov.in", "mospi.gov.in", "fred.stlouisfed.org",
+                "federalreserve.gov", "nsdl.co.in", "economictimes.com", "reuters.com",
+            ],
+        }],
+        timeout_s=120,
+    )
+
+    extract_prompt = (
+        f"Convert these macro findings into STRICT JSON for as_of_date={as_of_date}.\n"
+        "Each numeric field must be either null or {\"value\": number, \"source_ref\": \"source & date\"}.\n"
+        "Schema:\n"
+        "{\n"
+        f'  "as_of_date": "{as_of_date}",\n'
+        '  "us_10y_yield_pct": null, "in_10y_yield_pct": null, "fed_funds_rate_pct": null,\n'
+        '  "rbi_repo_rate_pct": null, "india_cpi_yoy_pct": null, "dxy_index": null,\n'
+        '  "usd_inr": null, "usd_inr_yoy_pct": null, "us_hy_oas_bps": null,\n'
+        '  "net_fpi_equity_90d_inr_cr": null, "india_credit_growth_yoy_pct": null,\n'
+        '  "india_mfg_pmi": null, "union_capex_ytd_yoy_pct": null, "brent_crude_usd": null,\n'
+        '  "china_ppi_yoy_pct": null, "usd_cny": null, "us_ism_mfg_pmi": null,\n'
+        '  "india_policy_notes": ["string"], "us_policy_notes": ["string"], "china_policy_notes": ["string"]\n'
+        "}\n\n"
+        f"FINDINGS:\n{search_resp.content}"
+    )
+    raw_json = openrouter_chat(
+        messages=[
+            ChatMessage(role="system", content="Return STRICT JSON only. Use null for missing metrics."),
+            ChatMessage(role="user", content=extract_prompt),
+        ],
+        model=WEB_RESEARCH_MODEL,
+        max_tokens=2000,
+        temperature=0.0,
+        json_mode=True,
+    )
+    parsed = json.loads(_strip_json_fences(raw_json))
+    if not isinstance(parsed, dict):
+        parsed = {"as_of_date": as_of_date}
+    parsed["web_citations"] = [{"url": c.url, "title": c.title} for c in search_resp.citations]
+    return parsed
+
+
+def research_company_scorecard(
+    isin: str,
+    name: str,
+    sector: str,
+    global_macro_brief: str = "",
+    *,
+    sub_sector: str = "",
+    value_chain_role: str = "",
+    archetype: str = "",
+    indexed_metrics: dict[str, Any] | None = None,
+    claims: Any = None,
+    house_thesis: Any = None,
+    analyst_config: Any = None,
+    symbol: str = "",
+    quant_pulse_summary: str = "",
+    survey_summary: str = "",
+    execution_trend: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run the LangGraph sub-category + policy-promise verification graph for one company."""
+    from indian_portfolio_agent.graph.company_workflow import verify_company_with_graph
+
+    return verify_company_with_graph(
+        isin=isin,
+        name=name,
+        sector=sector,
+        sub_sector=sub_sector,
+        value_chain_role=value_chain_role,
+        archetype=archetype,
+        global_macro_brief=global_macro_brief,
+        allow_web=True,
+        indexed_metrics=indexed_metrics,
+        claims=claims,
+        house_thesis=house_thesis,
+        analyst_config=analyst_config,
+        symbol=symbol,
+        quant_pulse_summary=quant_pulse_summary,
+        survey_summary=survey_summary,
+        execution_trend=execution_trend,
+    )

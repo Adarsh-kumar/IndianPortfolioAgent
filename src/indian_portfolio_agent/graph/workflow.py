@@ -42,6 +42,8 @@ async def run_research(
     time_horizon: str = "1-3y",
     risk_band: str = "medium",
     constraints: dict[str, Any] | None = None,
+    allow_web: bool = True,
+    global_macro_brief: str = "",
 ) -> ResearchState:
     graph = create_research_graph()
     state = create_initial_state(
@@ -49,6 +51,8 @@ async def run_research(
         time_horizon=time_horizon,
         risk_band=risk_band,
         sector_universe=sector_universe,
+        allow_web=allow_web,
+        global_macro_brief=global_macro_brief,
     )
     if constraints:
         state["constraints"] = constraints

@@ -18,6 +18,8 @@ class ResearchState(TypedDict):
 
     # Sector analysis
     sector_universe: list[str]
+    allow_web: bool
+    global_macro_brief: str
     gap_analysis: dict[str, dict[str, Any]]  # sector -> {confidence, queries, missing}
     web_research: dict[str, dict[str, Any]]  # sector -> {text, citations, num_sources}
     sector_deep_dives: dict[str, dict[str, Any]]
@@ -37,6 +39,8 @@ def create_initial_state(
     time_horizon: str = "1-3y",
     risk_band: str = "medium",
     sector_universe: list[str] | None = None,
+    allow_web: bool = True,
+    global_macro_brief: str = "",
 ) -> ResearchState:
     if run_id is None:
         run_id = f"RUN-{datetime.now().strftime('%Y%m%d%H%M%S')}"
@@ -50,6 +54,8 @@ def create_initial_state(
         risk_band=risk_band,
         constraints={},
         sector_universe=sector_universe or [],
+        allow_web=allow_web,
+        global_macro_brief=global_macro_brief,
         gap_analysis={},
         web_research={},
         sector_deep_dives={},
